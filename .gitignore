@@ -27,8 +27,7 @@ placeholder_testquestions_contexts.json
 
 deploy_on_Azure.bicep
 deploy.bicepparam
-deploy.bicep
-cloud-init.yaml
+
 .DS_Store
 .DS_Store
 
