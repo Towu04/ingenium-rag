@@ -1,5 +1,9 @@
 .env
+<<<<<<< HEAD
+eval.env
+=======
 credentials.txt
+>>>>>>> 0d61782feda925d204e52bac2407909138d868f8
 data/
 __pycache__/
 *.py[cod]
