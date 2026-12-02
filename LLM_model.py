@@ -1,7 +1,10 @@
-"""Install and start Ollama, then run: python LLM_model.py --setup.
-Import the four RAG functions below to use them in another script.
-Each function accepts retrieved source text and returns text.
-"""
+
+# set WONKA_BEARER_TOKEN in .env file
+# set WONKA_BASE_URL in .env file
+
+# call "python LLM_model.py --set_wonka_id <agent_id>" to set the Wonka agent ID, and execute
+# call "python LLM_model.py --setup" to download the Qwen3 model using Ollama
+
 
 import argparse
 import json
@@ -61,7 +64,71 @@ def setup_LLM():
     return True
 
 
-def call_llm(instruction, question, context):
+
+import os
+from dotenv import load_dotenv
+import requests
+
+
+load_dotenv()
+
+BASE_URL = os.getenv("WONKA_BASE_URL")
+TOKEN = os.getenv("WONKA_BEARER_TOKEN")
+AGENT_ID = "agent_9VG1vtjhHS5rUuoLwvQRl"
+
+HEADERS = {
+    "Authorization": f"Bearer {TOKEN}",
+    "Content-Type": "application/json"
+}
+
+
+def get_wonka_models():
+    if not TOKEN:
+        raise ValueError("Missing WONKA_BEARER_TOKEN")
+
+    response = requests.get(
+        f"{BASE_URL}/models",
+        headers=HEADERS,
+        timeout=30
+    )
+
+    response.raise_for_status()
+    models = response.json().get("data", [])
+    #for model in models:
+    #    print("Agent ID:", model.get("id"))
+    return models
+
+def change_model(new_id):
+    global AGENT_ID
+    AGENT_ID = new_id
+
+
+def call_wonka(instruction, question, context=None):
+    if not AGENT_ID:
+        raise ValueError("Select a model using change_model(new_id).")
+
+    content = f"{instruction}\n\nQuestion: {question}"
+    if context:
+        content += f"\n\nContext: {context}"
+
+    response = requests.post(
+        f"{BASE_URL}/chat/completions",
+        headers=HEADERS,
+        json={
+            "model": AGENT_ID,
+            "messages": [
+                {"role": "user", "content": content}
+            ]
+        },
+        timeout=300
+    )
+
+    response.raise_for_status()
+    return response.json()["choices"][0]["message"]["content"]
+
+
+
+def call_local_llm(instruction, question, context):
     """Shared model call; context is text, optionally containing source labels."""
     if not context.strip():
         return "Insufficient context: no source context supplied."
@@ -92,35 +159,52 @@ def call_llm(instruction, question, context):
         raise ValueError("Model response was truncated.")
     return result["response"].strip()
 
-# Each RAG responsibility has its own function, sharing call_llm above.
+
 def generate_answer(question, context):
     """Answer a question using retrieved information."""
-    return call_llm("Answer the question clearly and directly.", question, context)
+    return call_wonka("Answer the question clearly and directly.", question, context)
 
 
 def summarize_context(context):
     """Summarize the main points of retrieved information."""
-    return call_llm("Summarize concisely, preserving important facts.", "Summarize this context.", context)
+    return call_wonka("Summarize concisely, preserving important facts.", "Summarize this context.", context)
 
 
 def extract_information(question, context):
     """Extract requested details, such as names, dates, amounts, or client data."""
-    return call_llm("Extract only the requested details. Preserve exact names and values.", question, context)
+    return call_wonka("Extract only the requested details. Preserve exact names and values.", question, context)
 
 
 def compare_information(question, context):
     """Compare items using the similarities and differences supported by the context."""
-    return call_llm("Compare the requested items. Explain relevant similarities and differences.", question, context)
-
+    return call_wonka("Compare the requested items. Explain relevant similarities and differences.", question, context)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--setup", action="store_true", help="Download Qwen3 using Ollama")
+
+    parser.add_argument(
+        "--setup",
+        action="store_true",
+        help="Download Qwen3 using Ollama"
+    )
+
+    parser.add_argument(
+        "--set_wonka_id",
+        type=str,
+        metavar="ID",
+        help="Set the Wonka agent ID"
+    )
+
     arguments = parser.parse_args()
+
     if arguments.setup:
         sys.exit(0 if setup_LLM() else 1)
-    parser.print_help()
 
-if __name__ == "__main__":
-    #setup_LLM()
-    print("LLM_model.py")
+    if arguments.set_wonka_id:
+        change_model(arguments.set_wonka_id)
+        print(f"Wonka agent set to: {AGENT_ID}")
+    else:
+        parser.print_help()
+
+    print(call_wonka("", "What is the capital of France?", " Paris is the capital of France."))
+    #print(get_wonka_models())
