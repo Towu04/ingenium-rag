@@ -1,4 +1,5 @@
 .env
+eval.env
 data/
 __pycache__/
 *.py[cod]
