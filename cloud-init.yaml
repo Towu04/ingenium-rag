@@ -16,5 +16,6 @@ runcmd:
     cd /application
 
     python3 -m venv .venv
-    .venv/bin/pip install -r requirements.txt
-    .venv/bin/python LLM_model.py --setup
+    
+    # .venv/bin/pip install -r requirements.txt
+    # .venv/bin/python LLM_model.py --setup
