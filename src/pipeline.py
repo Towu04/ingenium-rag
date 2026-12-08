@@ -823,6 +823,9 @@ def build_llm_client(settings: Settings | None = None) -> LLMClient:
             base_url=cfg.llm_base_url,
             model=cfg.llm_model,
             api_key=cfg.llm_api_key,
+            temperature=cfg.llm_temperature,
+            timeout=cfg.llm_timeout,
+            send_system_prompt=cfg.llm_send_system_prompt,
         )
     return ExtractiveStubLLM()
 
@@ -830,6 +833,9 @@ def build_llm_client(settings: Settings | None = None) -> LLMClient:
 def build_rag_pipeline(
     *,
     qdrant_path: str | Path | None = None,
+    qdrant_url: str | None = None,
+    qdrant_api_key: str | None = None,
+    force_local: bool = False,
     device: str | None = None,
     settings: Settings | None = None,
     on_progress: ProgressCallback | None = None,
@@ -842,7 +848,17 @@ def build_rag_pipeline(
     """
     cfg = settings or get_settings()
     eff_dev = detect_device(device or cfg.device)
-    repo = LocalHybridRepository(path=str(qdrant_path or cfg.qdrant_path))
+    eff_url = None if force_local else (qdrant_url if qdrant_url is not None else cfg.qdrant_url)
+    eff_key = (
+        None
+        if force_local
+        else (qdrant_api_key if qdrant_api_key is not None else cfg.qdrant_api_key)
+    )
+    repo = LocalHybridRepository(
+        path=qdrant_path or cfg.qdrant_path,
+        url=eff_url,
+        api_key=eff_key,
+    )
 
     if on_progress:
         on_progress("model_load_start", 0, 0, f"Loading {cfg.embedding_model} on {eff_dev}...")
@@ -887,7 +903,10 @@ def build_rag_pipeline(
         reranker=reranker,
         reranker_factory=_load_reranker if low_memory else None,
         low_memory=low_memory,
-        generator=GroundedGenerator(llm=build_llm_client(cfg)),
+        generator=GroundedGenerator(
+            llm=build_llm_client(cfg),
+            max_context_chars=cfg.llm_max_context_chars,
+        ),
         retrieve_k=cfg.retrieve_k,
         child_candidate_limit=cfg.child_candidate_limit,
         rerank_k=cfg.rerank_k,

@@ -21,6 +21,7 @@ from scripts._cli import (
     format_duration,
     format_page_ranges,
     out_console,
+    resolve_qdrant_target,
     run_cli,
     setup_cli_logging,
     suppress_hf_noise_early,
@@ -222,7 +223,13 @@ def _main() -> None:
     if not question:
         raise CLIError("No question provided. Pass a question argument or use Q='...' with make.")
 
-    ensure_qdrant_ready(args.qdrant_path, require_docs=True)
+    qdrant_url, qdrant_api_key, qdrant_path = resolve_qdrant_target(args, settings)
+    ensure_qdrant_ready(
+        qdrant_path,
+        qdrant_url=qdrant_url,
+        qdrant_api_key=qdrant_api_key,
+        require_docs=True,
+    )
     from storage import LocalHybridRepository
 
     t0 = time.perf_counter()
@@ -238,7 +245,11 @@ def _main() -> None:
             dev = detect_device(args.device or settings.device)
             prog("model_load_start", 0, 0, f"Loading {settings.embedding_model} on {dev}...")
             t_m = time.perf_counter()
-            repo = LocalHybridRepository(path=str(args.qdrant_path))
+            repo = LocalHybridRepository(
+                path=str(qdrant_path),
+                url=qdrant_url,
+                api_key=qdrant_api_key,
+            )
             embedder = BGEM3Embedder(model_name=settings.embedding_model, device=dev)
             prog(
                 "model_load_done",
@@ -255,7 +266,10 @@ def _main() -> None:
             )
         else:
             pipeline, repo = build_rag_pipeline(
-                qdrant_path=args.qdrant_path,
+                qdrant_path=qdrant_path,
+                qdrant_url=qdrant_url,
+                qdrant_api_key=qdrant_api_key,
+                force_local=args.local_qdrant,
                 device=args.device,
                 on_progress=prog,
                 low_memory=True,

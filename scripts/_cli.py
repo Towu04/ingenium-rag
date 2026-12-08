@@ -23,7 +23,7 @@ from rich.progress import (
 )
 from rich.table import Table
 
-from config import configure_logging
+from config import Settings, configure_logging, get_settings
 
 # Strict stdout vs stderr separation: primary output -> stdout, logs/status/errors -> stderr.
 out_console = Console(highlight=False)
@@ -47,16 +47,35 @@ def add_common_args(
     parser: argparse.ArgumentParser,
     *,
     default_qdrant_path: Path | None = None,
+    default_qdrant_url: str | None = None,
     include_qdrant: bool = True,
     include_json: bool = True,
 ) -> None:
-    """Register standardized verbosity, JSON output, and Qdrant path flags."""
+    """Register standardized verbosity, JSON output, and Qdrant connection flags."""
     if include_qdrant and default_qdrant_path is not None:
+        parser.add_argument(
+            "--qdrant-url",
+            type=str,
+            default=default_qdrant_url,
+            help="Qdrant server URL (e.g. http://localhost:6333; overrides QDRANT_URL in .env).",
+        )
+        parser.add_argument(
+            "--qdrant-api-key",
+            type=str,
+            default=None,
+            help="Optional Qdrant server API key (defaults to QDRANT_API_KEY in .env).",
+        )
         parser.add_argument(
             "--qdrant-path",
             type=Path,
             default=default_qdrant_path,
-            help=f"Local Qdrant storage directory (default: {default_qdrant_path}).",
+            help=f"Embedded local Qdrant storage directory (default: {default_qdrant_path}).",
+        )
+        parser.add_argument(
+            "--local",
+            dest="local_qdrant",
+            action="store_true",
+            help="Force embedded local disk Qdrant (--qdrant-path), bypassing QDRANT_URL in .env.",
         )
     if include_json:
         parser.add_argument(
@@ -126,6 +145,20 @@ def format_friendly_error(exc: BaseException) -> str:
     if isinstance(exc, FileNotFoundError):
         target = exc.filename or str(exc)
         return f"File or directory not found: {target}"
+    if isinstance(exc, ConnectionError):
+        return str(exc)
+
+    exc_type = type(exc).__name__
+    if exc_type == "ConnectError":
+        return (
+            "Could not connect to the configured LLM/API server. "
+            "Verify `LLM_BASE_URL` in `.env` and ensure the server or network is reachable."
+        )
+    if exc_type in {"TimeoutException", "ReadTimeout", "ConnectTimeout"}:
+        return (
+            "Request to the LLM/API server timed out. "
+            "Try increasing `LLM_TIMEOUT` in `.env` or reducing `TOP_K`."
+        )
 
     msg = str(exc)
     lower = msg.lower()
@@ -174,13 +207,54 @@ def print_kv_table(title: str, rows: Sequence[tuple[str, object]]) -> None:
     out_console.print(tbl)
 
 
-def ensure_qdrant_ready(qdrant_path: Path, *, require_docs: bool = True) -> None:
-    """Fail fast with a friendly hint if the local Qdrant index is missing or empty."""
+def resolve_qdrant_target(
+    args: argparse.Namespace,
+    settings: Settings | None = None,
+) -> tuple[str | None, str | None, Path]:
+    """Resolve `(url, api_key, path)` respecting `--local` override over `QDRANT_URL`."""
+    cfg = settings or get_settings()
+    path: Path = getattr(args, "qdrant_path", None) or cfg.qdrant_path
+    if getattr(args, "local_qdrant", False):
+        return None, None, path
+    raw_url = getattr(args, "qdrant_url", None)
+    eff_url = raw_url if raw_url is not None else cfg.qdrant_url
+    clean_url = eff_url.strip() if isinstance(eff_url, str) and eff_url.strip() else None
+    raw_key = getattr(args, "qdrant_api_key", None)
+    eff_key = raw_key if raw_key is not None else cfg.qdrant_api_key
+    return clean_url, eff_key, path
+
+
+def qdrant_target_label(url: str | None, path: Path) -> str:
+    """Human-readable label describing whether Qdrant is connected in server or local mode."""
+    return f"Server: {url}" if url else f"Local: {path}"
+
+
+def ensure_qdrant_ready(
+    qdrant_path: Path,
+    *,
+    qdrant_url: str | None = None,
+    qdrant_api_key: str | None = None,
+    require_docs: bool = True,
+) -> None:
+    """Fail fast with a friendly hint if Qdrant server is unreachable or the index is empty."""
+    from storage import LocalHybridRepository
+
+    if qdrant_url:
+        try:
+            with LocalHybridRepository(url=qdrant_url, api_key=qdrant_api_key) as repo:
+                if require_docs and repo.collection_counts()["documents"] == 0:
+                    raise CLIError(
+                        f"Qdrant server at '{qdrant_url}' is empty (0 documents). "
+                        "Run 'make ingest' or 'make qdrant-migrate' first."
+                    )
+        except ConnectionError as exc:
+            raise CLIError(str(exc)) from exc
+        return
+
     if not qdrant_path.exists():
         raise CLIError(f"Qdrant index not found at '{qdrant_path}'. Run 'make ingest' first.")
     if not require_docs:
         return
-    from storage import LocalHybridRepository
 
     with LocalHybridRepository(path=str(qdrant_path)) as repo:
         if repo.collection_counts()["documents"] == 0:

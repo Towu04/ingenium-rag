@@ -27,11 +27,13 @@ from config import detect_device, get_settings
 from domain import Answer, RetrievalTrace
 from scripts._cli import (
     CLIError,
+    add_common_args,
     build_parser,
     clean_preview,
     ensure_qdrant_ready,
     format_duration,
     format_page_ranges,
+    resolve_qdrant_target,
     run_cli,
     suppress_hf_noise_early,
 )
@@ -262,6 +264,7 @@ def _render_banner(
     device: str,
     answer_mode: str,
     qdrant_path: Path,
+    qdrant_url: str | None = None,
 ) -> None:
     proj_str = (
         ", ".join(f"{proj} ({cnt:,} docs)" for proj, cnt in overview["projects"].items())
@@ -280,11 +283,14 @@ def _render_banner(
     )
     grid.add_row("Answer Mode", answer_mode)
     grid.add_row("Engine", f"Hybrid Dense + Sparse (BGE-M3) + Reranker on [bold]{device}[/bold]")
-    try:
-        display_path = str(qdrant_path.resolve().relative_to(Path.cwd().resolve()))
-    except ValueError:
-        display_path = str(qdrant_path)
-    grid.add_row("Index Path", f"[dim]{display_path}[/dim]")
+    if qdrant_url:
+        display_target = f"Qdrant Server ({qdrant_url})"
+    else:
+        try:
+            display_target = f"Local ({qdrant_path.resolve().relative_to(Path.cwd().resolve())})"
+        except ValueError:
+            display_target = f"Local ({qdrant_path})"
+    grid.add_row("Vector Store", f"[dim]{display_target}[/dim]")
 
     console.print()
     console.print(
@@ -386,11 +392,17 @@ class _DemoEngine:
         self,
         *,
         qdrant_path: Path,
+        qdrant_url: str | None = None,
+        qdrant_api_key: str | None = None,
+        force_local: bool = False,
         device: str,
         low_memory: bool,
         default_min_score: float,
     ) -> None:
         self.qdrant_path = qdrant_path
+        self.qdrant_url = qdrant_url
+        self.qdrant_api_key = qdrant_api_key
+        self.force_local = force_local
         self.device = device
         self.low_memory = low_memory
         self.default_min_score = default_min_score
@@ -401,7 +413,11 @@ class _DemoEngine:
         from storage import LocalHybridRepository
 
         if self.low_memory:
-            with LocalHybridRepository(path=str(self.qdrant_path)) as repo:
+            with LocalHybridRepository(
+                path=str(self.qdrant_path),
+                url=self.qdrant_url,
+                api_key=self.qdrant_api_key,
+            ) as repo:
                 return _collect_kb_overview(repo)
 
         from pipeline import build_rag_pipeline
@@ -412,6 +428,9 @@ class _DemoEngine:
         ):
             self._pipeline, self._repo = build_rag_pipeline(
                 qdrant_path=self.qdrant_path,
+                qdrant_url=self.qdrant_url,
+                qdrant_api_key=self.qdrant_api_key,
+                force_local=self.force_local,
                 device=self.device,
                 low_memory=False,
             )
@@ -442,6 +461,9 @@ class _DemoEngine:
 
             pipeline, repo = build_rag_pipeline(
                 qdrant_path=self.qdrant_path,
+                qdrant_url=self.qdrant_url,
+                qdrant_api_key=self.qdrant_api_key,
+                force_local=self.force_local,
                 device=self.device,
                 low_memory=True,
             )
@@ -559,17 +581,12 @@ def _main() -> None:
             "  make demo SCENARIOS=data/my_demo.json      # custom scenario deck"
         ),
     )
+    settings = get_settings()
     parser.add_argument(
         "--scenarios",
         type=Path,
         default=DEFAULT_SCENARIOS_PATH,
         help=f"JSON file of scripted demo scenarios (default: {DEFAULT_SCENARIOS_PATH}).",
-    )
-    parser.add_argument(
-        "--qdrant-path",
-        type=Path,
-        default=None,
-        help="Local Qdrant storage directory (defaults to Settings.qdrant_path).",
     )
     parser.add_argument(
         "--device",
@@ -611,18 +628,17 @@ def _main() -> None:
         action="store_true",
         help="Reload embedder/reranker sequentially per query to minimize peak RAM.",
     )
-    parser.add_argument(
-        "-v",
-        "--verbose",
-        action="store_true",
-        help="Keep third-party logs enabled and show full tracebacks on error.",
-    )
+    add_common_args(parser, default_qdrant_path=settings.qdrant_path, include_json=False)
     args = parser.parse_args()
 
     _silence_library_noise(verbose=args.verbose)
-    settings = get_settings()
-    qdrant_path = args.qdrant_path or settings.qdrant_path
-    ensure_qdrant_ready(qdrant_path, require_docs=True)
+    qdrant_url, qdrant_api_key, qdrant_path = resolve_qdrant_target(args, settings)
+    ensure_qdrant_ready(
+        qdrant_path,
+        qdrant_url=qdrant_url,
+        qdrant_api_key=qdrant_api_key,
+        require_docs=True,
+    )
 
     scenarios: list[DemoScenario] = []
     if not args.live:
@@ -631,14 +647,22 @@ def _main() -> None:
     console = Console(file=sys.__stdout__, highlight=False)
     device = detect_device(args.device or settings.device)
     using_llm = bool(settings.llm_base_url and settings.llm_model)
+    is_local_llm = bool(
+        settings.llm_base_url
+        and any(h in settings.llm_base_url.lower() for h in ("localhost", "127.0.0.1"))
+    )
+    llm_kind = "Local LLM" if is_local_llm else "Hosted LLM"
     answer_mode = (
-        f"[bold green]Local LLM[/bold green] ({settings.llm_model})"
+        f"[bold green]{llm_kind}[/bold green] ({settings.llm_model})"
         if using_llm
         else "[bold cyan]Grounded Extractive Mode[/bold cyan] [dim](verbatim cited passages)[/dim]"
     )
 
     engine = _DemoEngine(
         qdrant_path=qdrant_path,
+        qdrant_url=qdrant_url,
+        qdrant_api_key=qdrant_api_key,
+        force_local=args.local_qdrant,
         device=device,
         low_memory=args.low_memory,
         default_min_score=args.min_score,
@@ -655,6 +679,7 @@ def _main() -> None:
             device=device,
             answer_mode=answer_mode,
             qdrant_path=qdrant_path,
+            qdrant_url=qdrant_url,
         )
         if not args.low_memory:
             console.print(f"[dim]Search engine warmed up in {format_duration(warm_elapsed)}.[/dim]")

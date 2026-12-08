@@ -19,6 +19,8 @@ from scripts._cli import (
     format_duration,
     out_console,
     print_kv_table,
+    qdrant_target_label,
+    resolve_qdrant_target,
     run_cli,
     setup_cli_logging,
     suppress_hf_noise_early,
@@ -199,6 +201,208 @@ def _print_report(
             )
 
 
+def _run_dry_run(args, settings, catalog: Path | None, parser) -> None:
+    """Preview file inventory and inferred metadata without downloading or extracting."""
+    etl = ETLRunner(catalog_path=catalog)
+    if args.from_sharepoint:
+        sites = load_sharepoint_sites(
+            sites_file=args.sites_file,
+            site_override=args.site,
+            folder_prefix=args.folder_prefix,
+            settings=settings,
+        )
+        base_sp = SharePointConnector.from_env(json_out_dir=args.processed_dir / "json")
+        all_ext: dict[str, int] = {}
+        total_files = 0
+        unauthorized_sites: list[str] = []
+        site_rows: list[tuple[str, int, int, int, int, str]] = []
+        for spec in sites:
+            site_label = f"{spec.hostname}{spec.site_path}"
+            try:
+                summary = etl.scan_sharepoint_inventory(
+                    connector=base_sp.for_site(spec),
+                    folder_prefix=args.folder_prefix or spec.folder_prefix,
+                )
+                total_files += summary.total_files
+                for ext, cnt in summary.extension_counts.items():
+                    all_ext[ext] = all_ext.get(ext, 0) + cnt
+                site_rows.append(
+                    (
+                        site_label,
+                        summary.total_files,
+                        summary.extension_counts.get(".pdf", 0),
+                        summary.extension_counts.get(".docx", 0),
+                        summary.extension_counts.get(".xlsx", 0),
+                        "[green]OK[/green]",
+                    )
+                )
+                if not args.as_json:
+                    _print_inventory(
+                        f"SharePoint ({site_label})", summary, preview_limit=args.limit
+                    )
+            except SharePointAuthError as auth_err:
+                unauthorized_sites.append(site_label)
+                site_rows.append((site_label, 0, 0, 0, 0, "[red]401/403[/red]"))
+                err_console.print(f"[yellow]Skipping unauthorized site:[/yellow] {auth_err}")
+        if args.as_json:
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "sites": [f"{s.hostname}{s.site_path}" for s in sites],
+                        "total_files": total_files,
+                        "extension_counts": all_ext,
+                        "unauthorized_sites": unauthorized_sites,
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+        elif len(sites) > 1:
+            out_console.print()
+            rollup = Table(
+                title=f"Multi-Site Dry-Run Rollup ({len(sites)} sites)",
+                header_style="bold cyan",
+            )
+            rollup.add_column("Site", style="cyan", no_wrap=True, overflow="ellipsis")
+            rollup.add_column("Files", justify="right", style="green")
+            rollup.add_column("PDF", justify="right")
+            rollup.add_column("DOCX", justify="right")
+            rollup.add_column("XLSX", justify="right")
+            rollup.add_column("Status", justify="center")
+            for s_lbl, n_all, n_pdf, n_docx, n_xlsx, status in site_rows:
+                rollup.add_row(
+                    s_lbl,
+                    f"{n_all:,}",
+                    f"{n_pdf:,}",
+                    f"{n_docx:,}",
+                    f"{n_xlsx:,}",
+                    status,
+                )
+            rollup.add_section()
+            rollup.add_row(
+                "[bold]TOTAL[/bold]",
+                f"[bold]{total_files:,}[/bold]",
+                f"[bold]{all_ext.get('.pdf', 0):,}[/bold]",
+                f"[bold]{all_ext.get('.docx', 0):,}[/bold]",
+                f"[bold]{all_ext.get('.xlsx', 0):,}[/bold]",
+                f"[dim]{len(sites) - len(unauthorized_sites)}/{len(sites)} OK[/dim]",
+            )
+            out_console.print(rollup)
+        return
+    if args.raw_dir is not None:
+        summary = etl.scan_inventory(args.raw_dir)
+        title = str(args.raw_dir)
+        if args.as_json:
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "source": title,
+                        "total_files": summary.total_files,
+                        "extension_counts": summary.extension_counts,
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+        else:
+            _print_inventory(title, summary, preview_limit=args.limit)
+        return
+    parser.error("--dry-run requires --raw-dir or --from-sharepoint.")
+
+
+def _run_extract_only(args, settings, catalog: Path | None, parser) -> None:
+    """Run ETL extraction into `processed_dir` without embedding or Qdrant upserts."""
+    t0 = time.perf_counter()
+    etl = ETLRunner(
+        catalog_path=catalog,
+        markdown_out_dir=args.processed_dir / "markdown",
+        json_out_dir=args.processed_dir / "json",
+        manifest_path=args.processed_dir / "manifest.json",
+        drop_noisy_callouts=not args.keep_noisy_callouts,
+        skip_archive_folders=False if args.include_archives else None,
+    )
+    with PipelineProgress(quiet=args.quiet, json_mode=args.as_json) as prog:
+        if args.from_sharepoint:
+            sites = load_sharepoint_sites(
+                sites_file=args.sites_file,
+                site_override=args.site,
+                folder_prefix=args.folder_prefix,
+                settings=settings,
+            )
+            base_sp = SharePointConnector.from_env(json_out_dir=args.processed_dir / "json")
+            ns_by_site = len(sites) > 1
+            from etl import ETLRunResult
+
+            res = ETLRunResult()
+            for spec in sites:
+                site_res = etl.run_sharepoint(
+                    connector=base_sp.for_site(spec),
+                    force=args.force,
+                    max_files=args.max_files,
+                    folder_prefix=args.folder_prefix or spec.folder_prefix,
+                    workers=args.workers,
+                    project_override=spec.project_code,
+                    namespace_by_site=ns_by_site,
+                    on_progress=prog,
+                )
+                res.discovered_files += site_res.discovered_files
+                res.processed_files += site_res.processed_files
+                res.skipped_unchanged_files += site_res.skipped_unchanged_files
+                res.scanned_empty_files += site_res.scanned_empty_files
+                res.dropped_noisy_callouts += site_res.dropped_noisy_callouts
+                res.failed_files += site_res.failed_files
+                res.unauthorized_count += site_res.unauthorized_count
+                res.unauthorized_targets.extend(site_res.unauthorized_targets)
+                res.limitations_logged += site_res.limitations_logged
+        elif args.raw_dir is not None:
+            res = etl.run_local(
+                args.raw_dir, force=args.force, workers=args.workers, on_progress=prog
+            )
+        else:
+            parser.error("--extract-only requires --raw-dir or --from-sharepoint.")
+            return
+
+    elapsed = time.perf_counter() - t0
+    if args.as_json:
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "elapsed_seconds": round(elapsed, 2),
+                    "discovered_files": res.discovered_files,
+                    "processed_files": res.processed_files,
+                    "skipped_unchanged_files": res.skipped_unchanged_files,
+                    "scanned_empty_files": res.scanned_empty_files,
+                    "dropped_noisy_callouts": res.dropped_noisy_callouts,
+                    "unauthorized_count": res.unauthorized_count,
+                    "unauthorized_targets": res.unauthorized_targets,
+                    "failed_files": res.failed_files,
+                    "limitations_logged": res.limitations_logged,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        return
+
+    print_kv_table(
+        f"ETL Summary ({format_duration(elapsed)})",
+        [
+            ("Discovered", f"{res.discovered_files:,}"),
+            ("Processed", f"{res.processed_files:,}"),
+            ("Skipped (unchanged)", f"{res.skipped_unchanged_files:,}"),
+            ("Scanned / empty (needs OCR)", f"{res.scanned_empty_files:,}"),
+            ("Noisy callouts dropped", f"{res.dropped_noisy_callouts:,}"),
+            ("Unauthorized (401/403)", f"{res.unauthorized_count:,}"),
+            ("Failed", f"{res.failed_files:,}"),
+            ("Limitations logged", f"{res.limitations_logged:,}"),
+        ],
+    )
+    if res.unauthorized_targets:
+        out_console.print("[yellow]Unauthorized targets skipped:[/yellow]")
+        for t in res.unauthorized_targets[:20]:
+            out_console.print(f"  - {t}")
+
+
 def _main() -> None:
     suppress_hf_noise_early()
     settings = get_settings()
@@ -309,212 +513,27 @@ def _main() -> None:
         return
 
     if args.dry_run:
-        etl = ETLRunner(catalog_path=catalog)
-        if args.from_sharepoint:
-            sites = load_sharepoint_sites(
-                sites_file=args.sites_file,
-                site_override=args.site,
-                folder_prefix=args.folder_prefix,
-                settings=settings,
-            )
-            base_sp = SharePointConnector.from_env(json_out_dir=args.processed_dir / "json")
-            all_ext: dict[str, int] = {}
-            total_files = 0
-            unauthorized_sites: list[str] = []
-            site_rows: list[tuple[str, int, int, int, int, str]] = []
-            for spec in sites:
-                site_label = f"{spec.hostname}{spec.site_path}"
-                try:
-                    summary = etl.scan_sharepoint_inventory(
-                        connector=base_sp.for_site(spec),
-                        folder_prefix=args.folder_prefix or spec.folder_prefix,
-                    )
-                    total_files += summary.total_files
-                    for ext, cnt in summary.extension_counts.items():
-                        all_ext[ext] = all_ext.get(ext, 0) + cnt
-                    site_rows.append(
-                        (
-                            site_label,
-                            summary.total_files,
-                            summary.extension_counts.get(".pdf", 0),
-                            summary.extension_counts.get(".docx", 0),
-                            summary.extension_counts.get(".xlsx", 0),
-                            "[green]OK[/green]",
-                        )
-                    )
-                    if not args.as_json:
-                        _print_inventory(
-                            f"SharePoint ({site_label})", summary, preview_limit=args.limit
-                        )
-                except SharePointAuthError as auth_err:
-                    unauthorized_sites.append(site_label)
-                    site_rows.append((site_label, 0, 0, 0, 0, "[red]401/403[/red]"))
-                    err_console.print(f"[yellow]Skipping unauthorized site:[/yellow] {auth_err}")
-            if args.as_json:
-                sys.stdout.write(
-                    json.dumps(
-                        {
-                            "sites": [f"{s.hostname}{s.site_path}" for s in sites],
-                            "total_files": total_files,
-                            "extension_counts": all_ext,
-                            "unauthorized_sites": unauthorized_sites,
-                        },
-                        indent=2,
-                    )
-                    + "\n"
-                )
-            elif len(sites) > 1:
-                out_console.print()
-                rollup = Table(
-                    title=f"Multi-Site Dry-Run Rollup ({len(sites)} sites)",
-                    header_style="bold cyan",
-                )
-                rollup.add_column("Site", style="cyan", no_wrap=True, overflow="ellipsis")
-                rollup.add_column("Files", justify="right", style="green")
-                rollup.add_column("PDF", justify="right")
-                rollup.add_column("DOCX", justify="right")
-                rollup.add_column("XLSX", justify="right")
-                rollup.add_column("Status", justify="center")
-                for s_lbl, n_all, n_pdf, n_docx, n_xlsx, status in site_rows:
-                    rollup.add_row(
-                        s_lbl,
-                        f"{n_all:,}",
-                        f"{n_pdf:,}",
-                        f"{n_docx:,}",
-                        f"{n_xlsx:,}",
-                        status,
-                    )
-                rollup.add_section()
-                rollup.add_row(
-                    "[bold]TOTAL[/bold]",
-                    f"[bold]{total_files:,}[/bold]",
-                    f"[bold]{all_ext.get('.pdf', 0):,}[/bold]",
-                    f"[bold]{all_ext.get('.docx', 0):,}[/bold]",
-                    f"[bold]{all_ext.get('.xlsx', 0):,}[/bold]",
-                    f"[dim]{len(sites) - len(unauthorized_sites)}/{len(sites)} OK[/dim]",
-                )
-                out_console.print(rollup)
-            return
-        elif args.raw_dir is not None:
-            summary = etl.scan_inventory(args.raw_dir)
-            title = str(args.raw_dir)
-            if args.as_json:
-                sys.stdout.write(
-                    json.dumps(
-                        {
-                            "source": title,
-                            "total_files": summary.total_files,
-                            "extension_counts": summary.extension_counts,
-                        },
-                        indent=2,
-                    )
-                    + "\n"
-                )
-            else:
-                _print_inventory(title, summary, preview_limit=args.limit)
-            return
-        else:
-            parser.error("--dry-run requires --raw-dir or --from-sharepoint.")
-            return
-
-    t0 = time.perf_counter()
+        _run_dry_run(args, settings, catalog, parser)
+        return
 
     if args.extract_only:
-        etl = ETLRunner(
-            catalog_path=catalog,
-            markdown_out_dir=args.processed_dir / "markdown",
-            json_out_dir=args.processed_dir / "json",
-            manifest_path=args.processed_dir / "manifest.json",
-            drop_noisy_callouts=not args.keep_noisy_callouts,
-            skip_archive_folders=False if args.include_archives else None,
-        )
-        with PipelineProgress(quiet=args.quiet, json_mode=args.as_json) as prog:
-            if args.from_sharepoint:
-                sites = load_sharepoint_sites(
-                    sites_file=args.sites_file,
-                    site_override=args.site,
-                    folder_prefix=args.folder_prefix,
-                    settings=settings,
-                )
-                base_sp = SharePointConnector.from_env(json_out_dir=args.processed_dir / "json")
-                ns_by_site = len(sites) > 1
-                from etl import ETLRunResult
-
-                res = ETLRunResult()
-                for spec in sites:
-                    site_res = etl.run_sharepoint(
-                        connector=base_sp.for_site(spec),
-                        force=args.force,
-                        max_files=args.max_files,
-                        folder_prefix=args.folder_prefix or spec.folder_prefix,
-                        workers=args.workers,
-                        project_override=spec.project_code,
-                        namespace_by_site=ns_by_site,
-                        on_progress=prog,
-                    )
-                    res.discovered_files += site_res.discovered_files
-                    res.processed_files += site_res.processed_files
-                    res.skipped_unchanged_files += site_res.skipped_unchanged_files
-                    res.scanned_empty_files += site_res.scanned_empty_files
-                    res.dropped_noisy_callouts += site_res.dropped_noisy_callouts
-                    res.failed_files += site_res.failed_files
-                    res.unauthorized_count += site_res.unauthorized_count
-                    res.unauthorized_targets.extend(site_res.unauthorized_targets)
-                    res.limitations_logged += site_res.limitations_logged
-            elif args.raw_dir is not None:
-                res = etl.run_local(
-                    args.raw_dir, force=args.force, workers=args.workers, on_progress=prog
-                )
-            else:
-                parser.error("--extract-only requires --raw-dir or --from-sharepoint.")
-                return
-
-        elapsed = time.perf_counter() - t0
-        if args.as_json:
-            sys.stdout.write(
-                json.dumps(
-                    {
-                        "elapsed_seconds": round(elapsed, 2),
-                        "discovered_files": res.discovered_files,
-                        "processed_files": res.processed_files,
-                        "skipped_unchanged_files": res.skipped_unchanged_files,
-                        "scanned_empty_files": res.scanned_empty_files,
-                        "dropped_noisy_callouts": res.dropped_noisy_callouts,
-                        "unauthorized_count": res.unauthorized_count,
-                        "unauthorized_targets": res.unauthorized_targets,
-                        "failed_files": res.failed_files,
-                        "limitations_logged": res.limitations_logged,
-                    },
-                    indent=2,
-                )
-                + "\n"
-            )
-            return
-
-        print_kv_table(
-            f"ETL Summary ({format_duration(elapsed)})",
-            [
-                ("Discovered", f"{res.discovered_files:,}"),
-                ("Processed", f"{res.processed_files:,}"),
-                ("Skipped (unchanged)", f"{res.skipped_unchanged_files:,}"),
-                ("Scanned / empty (needs OCR)", f"{res.scanned_empty_files:,}"),
-                ("Noisy callouts dropped", f"{res.dropped_noisy_callouts:,}"),
-                ("Unauthorized (401/403)", f"{res.unauthorized_count:,}"),
-                ("Failed", f"{res.failed_files:,}"),
-                ("Limitations logged", f"{res.limitations_logged:,}"),
-            ],
-        )
-        if res.unauthorized_targets:
-            out_console.print("[yellow]Unauthorized targets skipped:[/yellow]")
-            for t in res.unauthorized_targets[:20]:
-                out_console.print(f"  - {t}")
+        _run_extract_only(args, settings, catalog, parser)
         return
+
+    t0 = time.perf_counter()
 
     from pipeline import IndexingPipeline
     from storage import LocalHybridRepository
 
+    qdrant_url, qdrant_api_key, qdrant_path = resolve_qdrant_target(args, settings)
+    target_label = qdrant_target_label(qdrant_url, qdrant_path)
+
     with (
-        LocalHybridRepository(path=str(args.qdrant_path)) as repo,
+        LocalHybridRepository(
+            path=str(qdrant_path),
+            url=qdrant_url,
+            api_key=qdrant_api_key,
+        ) as repo,
         PipelineProgress(quiet=args.quiet, json_mode=args.as_json) as prog,
     ):
         pipeline = IndexingPipeline(repository=repo, device=args.device)
@@ -606,7 +625,7 @@ def _main() -> None:
             ("Noisy callouts dropped", f"{stats.dropped_noisy_callouts:,}"),
             ("New parent / child chunks", f"{stats.total_parents:,} / {stats.total_children:,}"),
             (
-                f"Qdrant totals ({args.qdrant_path})",
+                f"Qdrant totals ({target_label})",
                 f"{counts['documents']:,} docs / {counts['parent_chunks']:,} parents / {counts['child_chunks']:,} children",
             ),
         ]

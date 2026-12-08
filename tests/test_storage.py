@@ -193,3 +193,174 @@ class TestHybridSearchAndFiltering:
         assert len(doc_children) == 2
         assert all("text" in ch for ch in doc_children)
         assert len(list(repo.iter_documents())) == 1
+
+
+class TestQdrantServerModeAndMigration:
+    def test_server_url_mode_uses_grpc_and_creates_payload_indexes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        init_kwargs: dict[str, object] = {}
+        indexed_fields: list[tuple[str, str]] = []
+
+        class _FakeServerClient:
+            def __init__(self, **kwargs: object) -> None:
+                init_kwargs.update(kwargs)
+
+            def collection_exists(self, name: str) -> bool:
+                return False
+
+            def create_collection(self, *args: object, **kwargs: object) -> None:
+                pass
+
+            def create_payload_index(
+                self, collection_name: str, field_name: str, field_schema: object
+            ) -> None:
+                indexed_fields.append((collection_name, field_name))
+
+            def close(self) -> None:
+                pass
+
+        monkeypatch.setattr("storage.qdrant.QdrantClient", _FakeServerClient)
+
+        with LocalHybridRepository(url="http://localhost:6333", api_key="secret-key") as repo:
+            assert repo.is_server_mode is True
+            assert repo.url == "http://localhost:6333"
+            assert repo.path is None
+
+        assert init_kwargs["url"] == "http://localhost:6333"
+        assert init_kwargs["api_key"] == "secret-key"
+        assert init_kwargs["prefer_grpc"] is True
+        assert set(indexed_fields) == {
+            ("documents", "document_id"),
+            ("parent_chunks", "document_id"),
+            ("child_chunks", "project"),
+            ("child_chunks", "building"),
+            ("child_chunks", "phase"),
+            ("child_chunks", "document_id"),
+        }
+
+    def test_server_mode_unreachable_raises_clear_connection_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _BrokenClient:
+            def __init__(self, **kwargs: object) -> None:
+                pass
+
+            def collection_exists(self, name: str) -> bool:
+                raise RuntimeError("Connection refused")
+
+        monkeypatch.setattr("storage.qdrant.QdrantClient", _BrokenClient)
+        with pytest.raises(ConnectionError, match="make qdrant-up"):
+            LocalHybridRepository(url="http://localhost:6333")
+
+    def test_settings_qdrant_url_and_cli_local_override(self) -> None:
+        import argparse
+        from pathlib import Path
+
+        from config import Settings
+        from scripts._cli import resolve_qdrant_target
+
+        s_server = Settings(qdrant_url="http://localhost:6333", qdrant_api_key="tok")
+        assert s_server.qdrant_url == "http://localhost:6333"
+        assert s_server.qdrant_api_key == "tok"
+
+        s_empty = Settings(qdrant_url="", qdrant_api_key="   ")
+        assert s_empty.qdrant_url is None
+        assert s_empty.qdrant_api_key is None
+
+        args_default = argparse.Namespace(
+            qdrant_url=None,
+            qdrant_api_key=None,
+            qdrant_path=Path("data/qdrant_poc"),
+            local_qdrant=False,
+        )
+        url, key, path = resolve_qdrant_target(args_default, s_server)
+        assert (url, key, path) == ("http://localhost:6333", "tok", Path("data/qdrant_poc"))
+
+        args_local = argparse.Namespace(
+            qdrant_url=None,
+            qdrant_api_key=None,
+            qdrant_path=Path("data/qdrant_poc"),
+            local_qdrant=True,
+        )
+        url_l, key_l, path_l = resolve_qdrant_target(args_local, s_server)
+        assert (url_l, key_l, path_l) == (None, None, Path("data/qdrant_poc"))
+
+    def test_migrate_qdrant_round_trip_preserves_dense_sparse_and_vectorless_points(self) -> None:
+        from qdrant_client import models
+
+        from scripts.migrate_qdrant import migrate_qdrant_clients
+
+        with (
+            LocalHybridRepository(path=":memory:") as src_repo,
+            LocalHybridRepository(path=":memory:") as dst_repo,
+        ):
+            doc, parents, children, batch = make_bundle(
+                doc_id="doc-mig",
+                num_parents=2,
+                children_per_parent=2,
+                project="06038.003",
+                building="Blok A - Blok H",
+                phase="Uitvoering",
+                dominant_dim_offset=7,
+            )
+            src_repo.upsert_document_bundle(doc, parents, children, batch)
+
+            summary = migrate_qdrant_clients(
+                src_repo.client,
+                dst_repo,
+                batch_size=2,
+                recreate=True,
+            )
+            assert summary["documents"] == {"source_count": 1, "migrated": 1, "target_count": 1}
+            assert summary["parent_chunks"] == {"source_count": 2, "migrated": 2, "target_count": 2}
+            assert summary["child_chunks"] == {"source_count": 4, "migrated": 4, "target_count": 4}
+
+            # Verify vectorless collections (`documents` & `parent_chunks`) payloads match exactly
+            assert list(dst_repo.iter_documents()) == list(src_repo.iter_documents())
+            src_parents = sorted(src_repo.iter_parents(), key=lambda p: p.id)
+            dst_parents = sorted(dst_repo.iter_parents(), key=lambda p: p.id)
+            assert dst_parents == src_parents
+
+            # Verify dense vectors + SparseVectors on `child_chunks` round-trip bit-for-bit
+            src_pts, _ = src_repo.client.scroll(
+                LocalHybridRepository.CHILDREN_COL,
+                limit=10,
+                with_payload=True,
+                with_vectors=True,
+            )
+            dst_pts, _ = dst_repo.client.scroll(
+                LocalHybridRepository.CHILDREN_COL,
+                limit=10,
+                with_payload=True,
+                with_vectors=True,
+            )
+            src_by_id = {pt.id: pt for pt in src_pts}
+            dst_by_id = {pt.id: pt for pt in dst_pts}
+            assert set(src_by_id.keys()) == set(dst_by_id.keys())
+
+            for pid, s_pt in src_by_id.items():
+                d_pt = dst_by_id[pid]
+                assert d_pt.payload == s_pt.payload
+                assert isinstance(s_pt.vector, dict) and isinstance(d_pt.vector, dict)
+                np.testing.assert_allclose(d_pt.vector["dense"], s_pt.vector["dense"], rtol=1e-6)
+                s_sparse = s_pt.vector["sparse"]
+                d_sparse = d_pt.vector["sparse"]
+                assert isinstance(s_sparse, models.SparseVector)
+                assert isinstance(d_sparse, models.SparseVector)
+                assert d_sparse.indices == s_sparse.indices
+                np.testing.assert_allclose(d_sparse.values, s_sparse.values, rtol=1e-6)
+
+            # Verify filtered hybrid search works identically on the migrated target
+            q = EncodedQuery(dense_vec=make_dense_vec(7), sparse_weights={107: 1.0})
+            hits = dst_repo.search_parents(q, project="06038.003", building="Blok H")
+            assert len(hits) >= 1
+            assert hits[0].parent_chunk.document_id == "doc-mig"
+
+            # Verify reset_collections wipes and recreates all 3 collections cleanly
+            dst_repo.reset_collections()
+            assert dst_repo.collection_counts() == {
+                "documents": 0,
+                "parent_chunks": 0,
+                "child_chunks": 0,
+            }
