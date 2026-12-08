@@ -12,8 +12,24 @@ Answer strictly from the numbered context passages supplied below.
 - Never invent values, equipment IDs, or sources."""
 
 
-def build_user_prompt(question: str, results: Sequence[SearchResult]) -> str:
-    """Format numbered parent-chunk context blocks with provenance headers for LLM generation."""
+def build_user_prompt(
+    question: str,
+    results: Sequence[SearchResult],
+    *,
+    max_context_chars: int | None = 16000,
+) -> str:
+    """Format numbered parent-chunk context blocks with provenance headers for LLM generation.
+
+    When `max_context_chars` is set, divides the character budget fairly across retrieved chunks
+    so multi-table prompts stay within beta agent / local LLM context limits.
+    """
+    n_results = len(results)
+    per_chunk_budget = (
+        max(400, max_context_chars // max(n_results, 1))
+        if max_context_chars is not None and max_context_chars > 0
+        else None
+    )
+
     blocks: list[str] = []
     for idx, result in enumerate(results, start=1):
         parent = result.parent_chunk
@@ -36,7 +52,11 @@ def build_user_prompt(question: str, results: Sequence[SearchResult]) -> str:
         if meta.phase:
             header_parts.append(f"Phase: {meta.phase}")
 
-        blocks.append(f"{' | '.join(header_parts)}\n{parent.text}")
+        body = parent.text
+        if per_chunk_budget is not None and len(body) > per_chunk_budget:
+            body = f"{body[:per_chunk_budget].rstrip()}\n[...truncated]"
+
+        blocks.append(f"{' | '.join(header_parts)}\n{body}")
 
     context_str = "\n\n---\n\n".join(blocks)
     return f"Context:\n{context_str}\n\nQuestion:\n{question}"
