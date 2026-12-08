@@ -505,3 +505,34 @@ def test_rag_pipeline_low_memory_releases_embedder_before_loading_reranker(tmp_p
         trace = rag.retrieve_with_trace("brandwerende deur EI1 30")
         assert events == ["reranker_loaded_after_embedder_freed"]
         assert len(trace.results) >= 1
+
+
+def test_build_rag_pipeline_forwards_qdrant_url_and_force_local(monkeypatch) -> None:
+    import pipeline as pipeline_module
+    from config import Settings
+
+    recorded_repos: list[dict[str, object]] = []
+
+    class _DummyRepo:
+        def __init__(self, **kwargs: object) -> None:
+            recorded_repos.append(kwargs)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(pipeline_module, "LocalHybridRepository", _DummyRepo)
+    monkeypatch.setattr(pipeline_module, "BGEM3Embedder", lambda **kw: _FakeEmbedder())
+    monkeypatch.setattr(pipeline_module, "BGEM3Reranker", lambda **kw: _FakeReranker())
+
+    cfg = Settings(qdrant_url="http://localhost:6333", qdrant_api_key="key-1")
+    _, repo_srv = pipeline_module.build_rag_pipeline(settings=cfg, low_memory=True)
+    repo_srv.close()
+    assert recorded_repos[-1]["url"] == "http://localhost:6333"
+    assert recorded_repos[-1]["api_key"] == "key-1"
+
+    _, repo_loc = pipeline_module.build_rag_pipeline(
+        settings=cfg, force_local=True, low_memory=True
+    )
+    repo_loc.close()
+    assert recorded_repos[-1]["url"] is None
+    assert recorded_repos[-1]["api_key"] is None

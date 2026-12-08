@@ -25,6 +25,8 @@ from scripts._cli import (
     format_duration,
     format_page_ranges,
     out_console,
+    qdrant_target_label,
+    resolve_qdrant_target,
     run_cli,
     setup_cli_logging,
     suppress_hf_noise_early,
@@ -33,8 +35,19 @@ from storage import LocalHybridRepository
 
 
 def _cmd_stats(args: argparse.Namespace) -> None:
-    ensure_qdrant_ready(args.qdrant_path, require_docs=False)
-    with LocalHybridRepository(path=str(args.qdrant_path)) as repo:
+    qdrant_url, qdrant_api_key, qdrant_path = resolve_qdrant_target(args)
+    target_label = qdrant_target_label(qdrant_url, qdrant_path)
+    ensure_qdrant_ready(
+        qdrant_path,
+        qdrant_url=qdrant_url,
+        qdrant_api_key=qdrant_api_key,
+        require_docs=False,
+    )
+    with LocalHybridRepository(
+        path=str(qdrant_path),
+        url=qdrant_url,
+        api_key=qdrant_api_key,
+    ) as repo:
         counts = repo.collection_counts()
 
         if args.doc_id:
@@ -113,7 +126,9 @@ def _cmd_stats(args: argparse.Namespace) -> None:
 
     if args.as_json:
         payload = {
-            "qdrant_path": str(args.qdrant_path),
+            "qdrant_mode": "server" if qdrant_url else "local",
+            "qdrant_url": qdrant_url,
+            "qdrant_path": None if qdrant_url else str(qdrant_path),
             "collections": counts,
             "metadata_distribution": {
                 "projects": dict(proj_counts.most_common()),
@@ -132,7 +147,7 @@ def _cmd_stats(args: argparse.Namespace) -> None:
     avg_parents = counts["parent_chunks"] / total_docs if counts["documents"] else 0.0
     avg_children = counts["child_chunks"] / total_docs if counts["documents"] else 0.0
 
-    overview = Table(title=f"Qdrant Index Overview ({args.qdrant_path})", header_style="bold cyan")
+    overview = Table(title=f"Qdrant Index Overview ({target_label})", header_style="bold cyan")
     overview.add_column("Collection", style="cyan")
     overview.add_column("Points", justify="right", style="green")
     overview.add_column("Avg / Doc", justify="right", style="dim")
@@ -183,12 +198,22 @@ def _cmd_stats(args: argparse.Namespace) -> None:
 
 
 def _cmd_export(args: argparse.Namespace) -> None:
-    ensure_qdrant_ready(args.qdrant_path, require_docs=False)
+    qdrant_url, qdrant_api_key, qdrant_path = resolve_qdrant_target(args)
+    ensure_qdrant_ready(
+        qdrant_path,
+        qdrant_url=qdrant_url,
+        qdrant_api_key=qdrant_api_key,
+        require_docs=False,
+    )
     out_dir: Path = args.out
     out_dir.mkdir(parents=True, exist_ok=True)
     doc_filter = args.doc_id
 
-    with LocalHybridRepository(path=str(args.qdrant_path)) as repo:
+    with LocalHybridRepository(
+        path=str(qdrant_path),
+        url=qdrant_url,
+        api_key=qdrant_api_key,
+    ) as repo:
         parents = [p.model_dump(mode="json") for p in repo.iter_parents(document_id=doc_filter)]
         children = list(repo.iter_children(document_id=doc_filter))
 
@@ -332,7 +357,13 @@ def _render_markdown_report(
 
 
 def _cmd_batch_query(args: argparse.Namespace) -> None:
-    ensure_qdrant_ready(args.qdrant_path, require_docs=True)
+    qdrant_url, qdrant_api_key, qdrant_path = resolve_qdrant_target(args)
+    ensure_qdrant_ready(
+        qdrant_path,
+        qdrant_url=qdrant_url,
+        qdrant_api_key=qdrant_api_key,
+        require_docs=True,
+    )
     questions = _load_questions(args.questions)
     if not questions:
         raise CLIError(f"No questions found in '{args.questions}'.")
@@ -344,7 +375,12 @@ def _cmd_batch_query(args: argparse.Namespace) -> None:
     traces: list[RetrievalTrace] = []
     with PipelineProgress(quiet=args.quiet, json_mode=args.as_json) as prog:
         pipeline, repo = build_rag_pipeline(
-            qdrant_path=args.qdrant_path, device=args.device, on_progress=prog
+            qdrant_path=qdrant_path,
+            qdrant_url=qdrant_url,
+            qdrant_api_key=qdrant_api_key,
+            force_local=args.local_qdrant,
+            device=args.device,
+            on_progress=prog,
         )
         with repo:
             prog("bar_start", 0, len(questions), "Running batch queries")

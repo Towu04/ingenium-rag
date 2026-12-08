@@ -84,10 +84,11 @@ def test_run_cli_exits_cleanly_without_traceback_unless_verbose(
         run_cli(_boom)
 
 
-def _cli_env() -> dict[str, str]:
+def _cli_env(*, qdrant_url: str = "") -> dict[str, str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = "src:."
     env["HF_HUB_OFFLINE"] = "1"
+    env["QDRANT_URL"] = qdrant_url
     return env
 
 
@@ -129,6 +130,7 @@ def test_cli_json_stdout_is_pure_and_parseable(tmp_path: Path) -> None:
         [
             sys.executable,
             "scripts/inspect_rag.py",
+            "--local",
             "--qdrant-path",
             str(qdrant_dir),
             "--json",
@@ -136,11 +138,12 @@ def test_cli_json_stdout_is_pure_and_parseable(tmp_path: Path) -> None:
         ],
         capture_output=True,
         text=True,
-        env=_cli_env(),
+        env=_cli_env(qdrant_url="http://127.0.0.1:19999"),
         check=False,
     )
     assert proc.returncode == 0
     parsed = json.loads(proc.stdout)
+    assert parsed["qdrant_mode"] == "local"
     assert parsed["collections"] == {"documents": 1, "parent_chunks": 1, "child_chunks": 1}
     assert parsed["metadata_distribution"]["projects"] == {"PRJ-100": 1}
 
@@ -148,7 +151,14 @@ def test_cli_json_stdout_is_pure_and_parseable(tmp_path: Path) -> None:
 def test_cli_friendly_errors_return_nonzero_without_traceback(tmp_path: Path) -> None:
     missing_qdrant = tmp_path / "does_not_exist"
     proc = subprocess.run(
-        [sys.executable, "scripts/query.py", "--qdrant-path", str(missing_qdrant), "test query"],
+        [
+            sys.executable,
+            "scripts/query.py",
+            "--local",
+            "--qdrant-path",
+            str(missing_qdrant),
+            "test query",
+        ],
         capture_output=True,
         text=True,
         env=_cli_env(),
@@ -163,6 +173,7 @@ def test_cli_friendly_errors_return_nonzero_without_traceback(tmp_path: Path) ->
         [
             sys.executable,
             "scripts/eval.py",
+            "--local",
             "--qdrant-path",
             str(missing_qdrant),
             "--dataset",

@@ -1,7 +1,9 @@
-"""Serverless, disk-persistent Hybrid Vector Repository using local Qdrant."""
+"""Hybrid Vector Repository supporting Docker/Cloud Qdrant server (`url`) and embedded local disk/memory (`path`)."""
 
+import logging
 import uuid
 from collections.abc import Iterable, Iterator, Sequence
+from pathlib import Path
 from typing import Any
 
 from qdrant_client import QdrantClient, models
@@ -15,6 +17,10 @@ from domain import (
     SearchResult,
 )
 
+logger = logging.getLogger(__name__)
+
+_UPSERT_BATCH_SIZE = 128
+
 
 def _to_uuid(key: str) -> str:
     """Generate a deterministic UUID5 point ID for Qdrant from any string identifier."""
@@ -22,18 +28,64 @@ def _to_uuid(key: str) -> str:
 
 
 class LocalHybridRepository:
-    """Persists documents, parent chunks, and hybrid (dense + sparse) child vectors locally."""
+    """Persists documents, parent chunks, and hybrid (dense + sparse) child vectors in Qdrant.
+
+    Connects to a Qdrant server over HTTP/gRPC when `url` is provided, and falls back to
+    embedded local disk or `:memory:` storage via `path` when `url` is `None`.
+    """
 
     DOCS_COL = "documents"
     PARENTS_COL = "parent_chunks"
     CHILDREN_COL = "child_chunks"
 
-    def __init__(self, path: str = "./data/qdrant_poc") -> None:
-        self.client = QdrantClient(path=path)
-        self._init_collections()
+    _SERVER_PAYLOAD_INDEXES: dict[str, tuple[str, ...]] = {
+        DOCS_COL: ("document_id",),
+        PARENTS_COL: ("document_id",),
+        CHILDREN_COL: ("project", "building", "phase", "document_id"),
+    }
+
+    def __init__(
+        self,
+        path: str | Path | None = "./data/qdrant_poc",
+        *,
+        url: str | None = None,
+        api_key: str | None = None,
+        prefer_grpc: bool = True,
+        timeout: float = 60.0,
+    ) -> None:
+        clean_url = url.strip() if isinstance(url, str) and url.strip() else None
+        self.is_server_mode: bool = clean_url is not None
+        self.url: str | None = clean_url
+        self.path: str | None = None if self.is_server_mode else str(path or "./data/qdrant_poc")
+        self.location: str = clean_url if clean_url is not None else (self.path or ":memory:")
+
+        if self.is_server_mode:
+            logger.debug(
+                "Connecting to Qdrant server at %s (prefer_grpc=%s).", clean_url, prefer_grpc
+            )
+            self.client = QdrantClient(
+                url=clean_url,
+                api_key=api_key or None,
+                prefer_grpc=prefer_grpc,
+                timeout=timeout,
+            )
+        else:
+            logger.debug("Opening embedded local Qdrant at '%s'.", self.path)
+            self.client = QdrantClient(path=self.path)
+
+        try:
+            self._init_collections()
+        except Exception as exc:
+            if self.is_server_mode:
+                raise ConnectionError(
+                    f"Could not connect to Qdrant server at '{clean_url}'. "
+                    "Ensure Docker Qdrant is running (`make qdrant-up`) or pass `--local` "
+                    "to use embedded disk mode."
+                ) from exc
+            raise
 
     def close(self) -> None:
-        """Close the local Qdrant client cleanly."""
+        """Close the Qdrant client cleanly."""
         self.client.close()
 
     def __enter__(self) -> "LocalHybridRepository":
@@ -54,6 +106,37 @@ class LocalHybridRepository:
                     "dense": models.VectorParams(size=1024, distance=models.Distance.COSINE)
                 },
                 sparse_vectors_config={"sparse": models.SparseVectorParams()},
+            )
+        if self.is_server_mode:
+            self._ensure_payload_indexes()
+
+    def _ensure_payload_indexes(self) -> None:
+        """Create idempotent keyword payload indexes for filtered HNSW search on Qdrant server."""
+        for col, fields in self._SERVER_PAYLOAD_INDEXES.items():
+            for field_name in fields:
+                self.client.create_payload_index(
+                    collection_name=col,
+                    field_name=field_name,
+                    field_schema=models.PayloadSchemaType.KEYWORD,
+                )
+
+    def reset_collections(self) -> None:
+        """Drop and recreate all three collections (used by `make reset-db` in server mode)."""
+        for col in (self.DOCS_COL, self.PARENTS_COL, self.CHILDREN_COL):
+            if self.client.collection_exists(col):
+                self.client.delete_collection(col)
+        self._init_collections()
+
+    def _upsert_batched(
+        self,
+        collection_name: str,
+        points: Sequence[models.PointStruct],
+        batch_size: int = _UPSERT_BATCH_SIZE,
+    ) -> None:
+        for start in range(0, len(points), batch_size):
+            self.client.upsert(
+                collection_name,
+                points=list(points[start : start + batch_size]),
             )
 
     def collection_counts(self) -> dict[str, int]:
@@ -108,9 +191,9 @@ class LocalHybridRepository:
         )
 
         if parents:
-            self.client.upsert(
+            self._upsert_batched(
                 self.PARENTS_COL,
-                points=[
+                [
                     models.PointStruct(
                         id=_to_uuid(p.id),
                         vector={},
@@ -121,9 +204,9 @@ class LocalHybridRepository:
             )
 
         if children:
-            self.client.upsert(
+            self._upsert_batched(
                 self.CHILDREN_COL,
-                points=[
+                [
                     models.PointStruct(
                         id=_to_uuid(c.id),
                         vector={

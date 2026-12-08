@@ -11,8 +11,10 @@ import sys
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote, urlparse
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # src/config.py -> repository root (overrideable via INGENIUM_ROOT in containers)
@@ -73,6 +75,8 @@ class Settings(BaseSettings):
     raw_sharepoint_dir: Path = ROOT / "data" / "raw_sharepoint"
     processed_dir: Path = ROOT / "data" / "processed"
     logs_dir: Path = ROOT / "data" / "logs"
+    qdrant_url: str | None = None
+    qdrant_api_key: str | None = None
     qdrant_path: Path = ROOT / "data" / "qdrant_poc"
 
     # --- Microsoft Entra ID & SharePoint Online ---
@@ -136,10 +140,22 @@ class Settings(BaseSettings):
     child_candidate_limit: int = 80
     rerank_k: int = 5
 
-    # --- Local LLM (OpenAI-compatible server e.g. Ollama / vLLM). Unset -> ExtractiveStubLLM. ---
+    # --- OpenAI-Compatible LLM (Local Ollama / vLLM or Hosted Agent API) ---
+    # Leave `llm_base_url` / `llm_model` unset to use the deterministic ExtractiveStubLLM.
     llm_base_url: str | None = None
     llm_api_key: str | None = None
     llm_model: str | None = None
+    llm_send_system_prompt: bool = True
+    llm_temperature: float | None = 0.0
+    llm_timeout: float = 120.0
+    llm_max_context_chars: int = 16000
+
+    @field_validator("llm_temperature", "qdrant_url", "qdrant_api_key", mode="before")
+    @classmethod
+    def _empty_str_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     model_config = SettingsConfigDict(env_file=str(ROOT / ".env"), extra="ignore")
 
