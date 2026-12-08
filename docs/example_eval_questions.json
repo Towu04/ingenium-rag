@@ -1,0 +1,24 @@
+[
+  {
+    "question": "Wat zijn de brandveiligheidseisen voor industriële gebouwen volgens bijlage 6?"
+  },
+  {
+    "question": "What are the thermal comfort simulation results with and without solar screens, including exceedance hours above 26°C?"
+  },
+  {
+    "question": "Welke ruimte en afmetingen zijn nodig voor het noodstroomaggregaat en de koelmachine?",
+    "project": "12345.001"
+  },
+  {
+    "question": "Wat zijn de eisen voor brandwerende deuren richting het trappenhuis?",
+    "project": "12345.001",
+    "building": "Blok A",
+    "phase": "Uitvoering",
+    "expected_sources": [
+      "General/05_Uitvoering/Brandpreventieverslag.pdf"
+    ]
+  },
+  {
+    "question": "Welk luchtdebiet wordt gevraagd voor de luchtgroep van de foyer?"
+  }
+]

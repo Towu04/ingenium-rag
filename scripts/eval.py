@@ -19,6 +19,7 @@ from scripts._cli import (
     err_console,
     format_duration,
     out_console,
+    resolve_qdrant_target,
     run_cli,
     setup_cli_logging,
     suppress_hf_noise_early,
@@ -72,7 +73,13 @@ def _main() -> None:
 
     setup_cli_logging(verbose=args.verbose, quiet=args.quiet, json_mode=args.as_json)
 
-    ensure_qdrant_ready(args.qdrant_path, require_docs=True)
+    qdrant_url, qdrant_api_key, qdrant_path = resolve_qdrant_target(args, settings)
+    ensure_qdrant_ready(
+        qdrant_path,
+        qdrant_url=qdrant_url,
+        qdrant_api_key=qdrant_api_key,
+        require_docs=True,
+    )
     rows = load_eval_rows(args.dataset)
     if not rows:
         raise CLIError(f"Evaluation dataset '{args.dataset}' is empty.")
@@ -82,7 +89,12 @@ def _main() -> None:
 
     with PipelineProgress(quiet=args.quiet, json_mode=args.as_json) as prog:
         pipeline, repo = build_rag_pipeline(
-            qdrant_path=args.qdrant_path, device=args.device, on_progress=prog
+            qdrant_path=qdrant_path,
+            qdrant_url=qdrant_url,
+            qdrant_api_key=qdrant_api_key,
+            force_local=args.local_qdrant,
+            device=args.device,
+            on_progress=prog,
         )
         with repo:
             results = run_evaluation(pipeline, rows, top_k=args.top_k, on_progress=prog)

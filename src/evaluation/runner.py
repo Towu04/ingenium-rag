@@ -27,15 +27,29 @@ class AnswerRunner(Protocol):
 
 
 def load_eval_rows(dataset_path: Path | str) -> list[dict[str, Any]]:
+    """Load evaluation questions from `.json` (dicts or strings), `.csv`, or `.txt`."""
     path = Path(dataset_path)
-    if path.suffix.lower() == ".json":
+    suffix = path.suffix.lower()
+    if suffix == ".json":
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, list):
-            raise ValueError("Evaluation JSON must contain a list of question objects.")
-        return data
-    if path.suffix.lower() == ".csv":
+            raise ValueError("Evaluation JSON must contain a list of question strings or objects.")
+        rows: list[dict[str, Any]] = []
+        for item in data:
+            if isinstance(item, str) and item.strip():
+                rows.append({"question": item.strip()})
+            elif isinstance(item, dict) and str(item.get("question") or "").strip():
+                rows.append(item)
+        return rows
+    if suffix == ".csv":
         with path.open(encoding="utf-8") as fh:
-            return list(csv.DictReader(fh))
+            return [row for row in csv.DictReader(fh) if str(row.get("question") or "").strip()]
+    if suffix == ".txt":
+        return [
+            {"question": line.strip()}
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
     raise ValueError(f"Unsupported evaluation dataset format: {path.suffix}")
 
 
@@ -71,6 +85,23 @@ def run_evaluation(
             {
                 "question": question,
                 "answer": answer.text,
+                "retrieved_contexts": [r.parent_chunk.text for r in answer.retrieved_results],
+                "retrieved_chunks": [
+                    {
+                        "parent_id": r.parent_chunk.id,
+                        "document_id": r.parent_chunk.document_id,
+                        "source_path": r.parent_chunk.metadata.source_path,
+                        "project": r.parent_chunk.metadata.project,
+                        "buildings": list(r.parent_chunk.metadata.buildings),
+                        "phase": r.parent_chunk.metadata.phase,
+                        "page_numbers": list(r.parent_chunk.page_numbers),
+                        "section_header": r.parent_chunk.section_header,
+                        "score": round(float(r.score), 4),
+                        "matched_child_text": r.matched_child_text,
+                        "text": r.parent_chunk.text,
+                    }
+                    for r in answer.retrieved_results
+                ],
                 "citations": [c.model_dump(mode="json") for c in answer.citations],
                 "retrieved_parent_ids": [r.parent_chunk.id for r in answer.retrieved_results],
                 "citation_precision": (
