@@ -1,6 +1,8 @@
 .env
 credentials.txt
 data/
+data*.zip
+~$*
 __pycache__/
 *.py[cod]
 .venv/
@@ -10,5 +12,4 @@ __pycache__/
 dist/
 build/
 *.egg-info/
-.DS_Store
 .DS_Store
